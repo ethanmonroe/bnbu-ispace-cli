@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bnbu-ispace-cli"
+version = "0.3.0"
+description = "Pure-HTTP CLI (and optional MCP server) for BNBU iSpace (Moodle 4.1 WebSession + iCal fallback), School Mail (ActiveSync), MIS & OA — built for AI agents on Linux VPS."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "ethanmonroe" }]
+keywords = ["bnbu", "ispace", "moodle", "cli", "mcp", "ai-agent", "exmail", "activesync"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Education",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Education",
+]
+dependencies = [
+  "httpx>=0.25",
+  "keyring>=24",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.9,<2"]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/ethanmonroe/bnbu-ispace-cli"
+Repository = "https://github.com/ethanmonroe/bnbu-ispace-cli"
+Issues = "https://github.com/ethanmonroe/bnbu-ispace-cli/issues"
+
+[project.scripts]
+ispace = "ispace_cli.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ispace_cli"]
