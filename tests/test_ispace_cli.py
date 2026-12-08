@@ -208,6 +208,55 @@ class TestStoreCacheCircuitBreakerAndSearch(unittest.TestCase):
             self.assertEqual(saved["moodle_session"], "abc987654321xyz")
             self.assertFalse(saved["session_expired"])
 
+    def test_auto_relogin_recovers_once_on_expired_ajax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "session.json"
+            cache_dir = Path(tmp) / "cache"
+            store = SessionStore(cfg)
+            store.save({"moodle_session": "stale_cookie", "sesskey": "old_key", "session_expired": False})
+            client = ISpaceClient(store=store, cache=DiskCache(cache_dir, min_interval=0), auto_relogin=True)
+
+            expired_body = json.dumps([{"error": True, "exception": {"errorcode": "servicerequireslogin", "message": "Not logged in"}}]).encode()
+            ok_body = json.dumps([{"error": False, "data": {"userid": 99, "timeremaining": 7200}}]).encode()
+
+            def fake_relogin(self_client=client, **_kw):
+                self_client._relogin_attempted = True
+                self_client.store.update(moodle_session="fresh_cookie", sesskey="fresh_key", session_expired=False, relogin_blocked=False)
+                return {"ok": True, "method": "direct_form", "has_sesskey": True}
+
+            with mock.patch.dict(os.environ, {"ISPACE_USERNAME": "u1", "ISPACE_PASSWORD": "p1"}):
+                with mock.patch.object(client, "_request", side_effect=[(200, {}, expired_body, ""), (200, {}, ok_body, "")]):
+                    with mock.patch.object(client, "relogin", side_effect=fake_relogin) as mocked_relogin:
+                        res = client.ajax("core_session_time_remaining", {})
+            self.assertEqual(res["userid"], 99)
+            self.assertEqual(mocked_relogin.call_count, 1)
+
+    def test_anti_lockout_blocks_after_failed_relogin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "session.json"
+            cache_dir = Path(tmp) / "cache"
+            store = SessionStore(cfg)
+            store.save({"moodle_session": "stale_cookie", "session_expired": True})
+            client = ISpaceClient(store=store, cache=DiskCache(cache_dir, min_interval=0), auto_relogin=True)
+
+            with mock.patch.dict(os.environ, {"ISPACE_USERNAME": "u1", "ISPACE_PASSWORD": "badpw"}):
+                with mock.patch.object(client, "_login_direct_form", return_value=(False, None, "<html></html>")):
+                    with mock.patch.object(client, "_login_bnbu_sso", return_value=(False, None, "SSO refused")):
+                        with self.assertRaises(SessionExpiredError):
+                            client.relogin()
+
+                # State must now lock out further auto-relogin attempts even in a brand-new client instance
+                st = store.load()
+                self.assertTrue(st["session_expired"])
+                self.assertTrue(st["relogin_blocked"])
+
+                client2 = ISpaceClient(store=store, cache=DiskCache(cache_dir, min_interval=0), auto_relogin=True)
+                self.assertFalse(client2.can_auto_relogin())
+                with mock.patch.object(client2, "_login_direct_form") as mocked_login:
+                    with self.assertRaises(SessionExpiredError):
+                        client2.ajax("core_session_time_remaining", {})
+                    mocked_login.assert_not_called()
+
     def test_search_text_default_exam_keywords(self) -> None:
         fake_client = mock.MagicMock()
         fake_client.courses.return_value = [{"id": 9788, "fullname": "Linear Algebra"}]

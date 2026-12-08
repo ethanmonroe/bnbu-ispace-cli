@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import html as html_lib
+import http.cookiejar
 import json
 import os
 import re
@@ -151,8 +152,8 @@ def save_private(path: Path, obj: Any) -> None:
         pass
 
 
-def get_credentials() -> tuple[str, str]:
-    """Optional BNBU SSO credentials (only needed for MIS / OA commands, NOT for iSpace or Mail)."""
+def get_optional_credentials() -> tuple[str, str] | None:
+    """Return (username, password) from env vars or OS keychain if configured, else None."""
     u, p = os.environ.get("ISPACE_USERNAME"), os.environ.get("ISPACE_PASSWORD")
     if not (u and p):
         try:
@@ -165,12 +166,20 @@ def get_credentials() -> tuple[str, str]:
                     break
         except Exception:
             u = p = None
-    if not (u and p):
+    if u and p:
+        return u, p
+    return None
+
+
+def get_credentials() -> tuple[str, str]:
+    """Return BNBU credentials from env vars or OS keychain, or raise ISpaceError."""
+    creds = get_optional_credentials()
+    if not creds:
         raise ISpaceError(
-            "MIS/OA commands require BNBU SSO credentials. Run `ispace sso-login` "
-            "or set ISPACE_USERNAME and ISPACE_PASSWORD (iSpace itself never needs your password)."
+            "No BNBU credentials configured. Run `ispace login` (OS keychain) "
+            "or set ISPACE_USERNAME and ISPACE_PASSWORD."
         )
-    return u, p
+    return creds
 
 
 class SessionStore:
@@ -371,7 +380,7 @@ def parse_ical(ics_text: str) -> list[dict[str, Any]]:
 
 
 class ISpaceClient:
-    """Pure-HTTP authenticated Moodle 4.1 client with circuit breaker, cache, and iCal fallback."""
+    """Pure-HTTP authenticated Moodle 4.1 client with auto-relogin, circuit breaker, cache, and iCal fallback."""
 
     def __init__(
         self,
@@ -379,12 +388,15 @@ class ISpaceClient:
         cache: DiskCache | None = None,
         timeout: int = 25,
         use_cache: bool = True,
+        auto_relogin: bool = True,
     ) -> None:
         self.store = store or SessionStore()
         self.cache = cache or DiskCache()
         self.timeout = timeout
         self.use_cache = use_cache
+        self.auto_relogin = auto_relogin and not bool(os.environ.get("ISPACE_NO_RELOGIN"))
         self.session_generation = 0
+        self._relogin_attempted = False
         self._opener = urllib.request.build_opener(_LoginDetectRedirectHandler())
 
     @property
@@ -398,6 +410,9 @@ class ISpaceClient:
     def base_url(self) -> str:
         return (os.environ.get("ISPACE_URL") or self.state.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
 
+    def sso_url(self) -> str:
+        return (os.environ.get("ISPACE_SSO_URL") or "https://sso.bnbu.edu.cn").rstrip("/")
+
     def _secrets(self) -> list[str]:
         st = self.state
         vals = [st.get("moodle_session") or "", st.get("sesskey") or ""]
@@ -407,30 +422,225 @@ class ISpaceClient:
             vals.append(m.group(1))
         return [v for v in vals if v]
 
-    def _mark_expired(self, reason: str) -> None:
+    def can_auto_relogin(self) -> bool:
+        if not self.auto_relogin or self._relogin_attempted:
+            return False
+        if self.state.get("relogin_blocked"):
+            return False
+        return get_optional_credentials() is not None
+
+    def _mark_expired(self, reason: str, *, block_relogin: bool = False) -> None:
         st = self.state
+        changed = False
         if not st.get("session_expired"):
             st["session_expired"] = True
             st["expired_at"] = now_iso()
             st["expired_reason"] = redact(reason, self._secrets())
             st["sesskey"] = None
+            changed = True
+        if block_relogin and not st.get("relogin_blocked"):
+            st["relogin_blocked"] = True
+            st["expired_at"] = now_iso()
+            st["expired_reason"] = redact(reason, self._secrets())
+            changed = True
+        if changed:
             self.store.save(st)
+
+    @staticmethod
+    def _extract_moodle_cookie(cj: http.cookiejar.CookieJar) -> str | None:
+        for c in cj:
+            if c.name == "MoodleSession" and c.value:
+                return c.value
+        return None
+
+    @staticmethod
+    def _extract_sesskey(text: str) -> str | None:
+        m = re.search(r'"sesskey"\s*:\s*"([^"]+)"', text) or re.search(r'name="sesskey"\s+value="([^"]+)"', text)
+        return m.group(1) if m else None
+
+    def _login_direct_form(self, opener: urllib.request.OpenerDirector, cj: http.cookiejar.CookieJar, user: str, pw: str) -> tuple[bool, str | None, str]:
+        """Strategy 1: Standard Moodle web login form (/login/index.php with logintoken)."""
+        login_url = f"{self.base_url()}/login/index.php"
+        req_get = urllib.request.Request(login_url, headers={"User-Agent": DEFAULT_USER_AGENT}, method="GET")
+        with opener.open(req_get, timeout=self.timeout) as resp:
+            page = resp.read().decode("utf-8", errors="replace")
+        m_tok = re.search(r'name="logintoken"\s+value="([^"]+)"', page) or re.search(
+            r'value="([^"]+)"\s+name="logintoken"', page
+        )
+        form = {"username": user, "password": pw, "anchor": ""}
+        if m_tok:
+            form["logintoken"] = m_tok.group(1)
+        data = urllib.parse.urlencode(form).encode("utf-8")
+        req_post = urllib.request.Request(
+            login_url,
+            data=data,
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Referer": login_url,
+            },
+            method="POST",
+        )
+        with opener.open(req_post, timeout=self.timeout) as resp:
+            final_url = resp.geturl()
+            body = resp.read().decode("utf-8", errors="replace")
+        if "/login/" not in final_url.lower() and "notloggedin" not in body[:4000]:
+            return True, self._extract_sesskey(body), page
+        return False, None, page
+
+    def _login_bnbu_sso(
+        self,
+        opener: urllib.request.OpenerDirector,
+        cj: http.cookiejar.CookieJar,
+        user: str,
+        pw: str,
+        login_page_html: str,
+    ) -> tuple[bool, str | None, str]:
+        """Strategy 2: BNBU SSO (SM2 encrypted password) -> OAuth2/Portal redirect into iSpace."""
+        from . import sm2
+
+        sso = self.sso_url()
+        # 1. Fetch SM2 public key
+        req_pk = urllib.request.Request(
+            f"{sso}/auth/flow/login/getSm2PubK",
+            headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+            method="GET",
+        )
+        with opener.open(req_pk, timeout=self.timeout) as resp:
+            pub_key = json.loads(resp.read().decode("utf-8", errors="replace")).get("data")
+        if not pub_key:
+            return False, None, "Could not fetch BNBU SSO SM2 public key."
+
+        # 2. Submit SM2-encrypted SSO login
+        payload = json.dumps({"userName": user, "password": sm2.encrypt(pub_key, pw.encode("utf-8"))}).encode("utf-8")
+        req_sso = urllib.request.Request(
+            f"{sso}/auth/pwd/tencent/login",
+            data=payload,
+            headers={
+                "User-Agent": DEFAULT_USER_AGENT,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Referer": f"{sso}/",
+            },
+            method="POST",
+        )
+        with opener.open(req_sso, timeout=self.timeout) as resp:
+            j = json.loads(resp.read().decode("utf-8", errors="replace"))
+        d = j.get("data") or {}
+        if d.get("needVerifyCode"):
+            return False, None, "BNBU SSO requested a verification code (CAPTCHA). Please sign in once in a browser."
+        if not d.get("success"):
+            msg = str(d.get("message") or j.get("message") or "SSO refused login")
+            return False, None, f"BNBU SSO failed: {msg}"
+
+        # 3. Follow iSpace OAuth2 login link from /login/index.php
+        m_oauth = re.search(r'href="([^"]*auth/oauth2/login\.php[^"]*)"', login_page_html)
+        if m_oauth:
+            oauth_url = html_lib.unescape(m_oauth.group(1))
+            if not oauth_url.startswith("http"):
+                oauth_url = urllib.parse.urljoin(f"{self.base_url()}/", oauth_url)
+            cur_url = oauth_url
+            for _ in range(12):
+                req_hop = urllib.request.Request(cur_url, headers={"User-Agent": DEFAULT_USER_AGENT}, method="GET")
+                with opener.open(req_hop, timeout=self.timeout) as resp:
+                    final_url = resp.geturl()
+                    body = resp.read().decode("utf-8", errors="replace")
+                m_js = re.search(r"""onload=["']\s*redirect\(\s*'([^']+)'""", body)
+                if m_js:
+                    cur_url = urllib.parse.urljoin(final_url, m_js.group(1))
+                    continue
+                if self.base_url().lower() in final_url.lower() and "/login/" not in final_url.lower() and "notloggedin" not in body[:4000]:
+                    return True, self._extract_sesskey(body), ""
+                break
+        return False, None, "BNBU SSO succeeded but could not complete OAuth2 handoff to iSpace."
+
+    def relogin(self, username: str | None = None, password: str | None = None, *, force: bool = False) -> dict[str, Any]:
+        """Re-authenticate using stored OS keychain / env credentials (single-attempt anti-lockout guard)."""
+        if not force:
+            if self._relogin_attempted:
+                raise SessionExpiredError("Auto-relogin already attempted once in this run; stopping to prevent lockout.")
+            if self.state.get("relogin_blocked"):
+                raise SessionExpiredError(
+                    "Auto-relogin blocked after a previous failed login (anti-lockout). "
+                    "Fix credentials via `ispace login` or clear via `ispace auth reset-breaker`."
+                )
+
+        if username and password:
+            user, pw = username, password
+        else:
+            creds = get_optional_credentials()
+            if not creds:
+                raise SessionExpiredError("No saved credentials for auto-relogin. Run `ispace login` or `ispace auth import`.")
+            user, pw = creds
+
+        self._relogin_attempted = True
+        cj = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        method_used = "direct_form"
+        last_err = "Invalid username or password on iSpace login."
+
+        try:
+            self.cache.pace()
+            ok, sesskey, login_page = self._login_direct_form(opener, cj, user, pw)
+            if not ok:
+                method_used = "bnbu_sso"
+                ok, sesskey, sso_err = self._login_bnbu_sso(opener, cj, user, pw, login_page)
+                if not ok and sso_err:
+                    last_err = sso_err
+        except (urllib.error.URLError, ValueError, KeyError, OSError) as e:
+            last_err = f"Login request error: {type(e).__name__}"
+            ok, sesskey = False, None
+
+        if not ok:
+            self._mark_expired(last_err, block_relogin=True)
+            raise SessionExpiredError(f"Auto-relogin failed ({redact(last_err, [pw])}). Circuit breaker locked.")
+
+        cookie_val = self._extract_moodle_cookie(cj)
+        if not cookie_val:
+            self._mark_expired("Login succeeded but MoodleSession cookie missing", block_relogin=True)
+            raise SessionExpiredError("Login did not return a MoodleSession cookie.")
+
+        st = self.state
+        st["moodle_session"] = cookie_val
+        st["sesskey"] = sesskey
+        st["session_expired"] = False
+        st["relogin_blocked"] = False
+        st["expired_at"] = None
+        st["expired_reason"] = None
+        st["notified_expired_at"] = None
+        st["last_relogin_at"] = now_iso()
+        st["last_relogin_method"] = method_used
+        self.store.save(st)
+        self.session_generation += 1
+        return {"ok": True, "method": method_used, "has_sesskey": bool(sesskey)}
 
     def _ensure_session(self) -> dict[str, Any]:
         st = self.state
         env_cookie = os.environ.get("ISPACE_COOKIE") or os.environ.get("MOODLE_SESSION")
         if env_cookie and not st.get("moodle_session"):
             st["moodle_session"] = env_cookie.strip()
+        if (not st.get("moodle_session") or st.get("session_expired")) and self.can_auto_relogin():
+            self.relogin()
+            st = self.state
         if not st.get("moodle_session"):
             raise SessionExpiredError(
-                "No MoodleSession configured. Run `push-auth-from-mac.sh` or `ispace auth import`."
+                "No MoodleSession configured. Run `ispace login`, `push-auth-from-mac.sh`, or `ispace auth import`."
             )
         if st.get("session_expired"):
             raise SessionExpiredError(
-                "Circuit breaker active: MoodleSession expired. Refresh with `ispace auth import` "
+                "Circuit breaker active: MoodleSession expired. Refresh with `ispace login` or `ispace auth import` "
                 "(or use `ispace ddl --source ical` for deadlines)."
             )
         return st
+
+    def _with_relogin(self, fn):
+        try:
+            return fn()
+        except SessionExpiredError:
+            if self.can_auto_relogin():
+                self.relogin()
+                return fn()
+            raise
 
     def _headers(self, referer: str | None = None, content_type: str | None = None) -> dict[str, str]:
         st = self._ensure_session()
@@ -505,48 +715,53 @@ class ISpaceClient:
             if cached is not None:
                 return cached
 
-        last_err: Exception | None = None
-        for attempt in range(2):
-            sesskey = self.fetch_sesskey(force=(attempt == 1))
-            url = (
-                f"{self.base_url()}/lib/ajax/service.php"
-                f"?sesskey={urllib.parse.quote(sesskey)}&info={urllib.parse.quote(methodname)}"
-            )
-            payload = json.dumps([{"index": 0, "methodname": methodname, "args": args or {}}]).encode("utf-8")
-            _, _, body, _ = self._request(
-                url,
-                method="POST",
-                data=payload,
-                headers=self._headers(content_type="application/json"),
-            )
-            try:
-                parsed = json.loads(body.decode("utf-8", errors="replace"))
-            except ValueError:
-                self._mark_expired(f"Non-JSON response from {methodname}")
-                raise SessionExpiredError(f"Unexpected non-JSON response from {methodname}; session likely expired.") from None
+        def _do_ajax() -> Any:
+            last_err: Exception | None = None
+            for attempt in range(2):
+                sesskey = self.fetch_sesskey(force=(attempt == 1))
+                url = (
+                    f"{self.base_url()}/lib/ajax/service.php"
+                    f"?sesskey={urllib.parse.quote(sesskey)}&info={urllib.parse.quote(methodname)}"
+                )
+                payload = json.dumps([{"index": 0, "methodname": methodname, "args": args or {}}]).encode("utf-8")
+                _, _, body, _ = self._request(
+                    url,
+                    method="POST",
+                    data=payload,
+                    headers=self._headers(content_type="application/json"),
+                )
+                try:
+                    parsed = json.loads(body.decode("utf-8", errors="replace"))
+                except ValueError:
+                    self._mark_expired(f"Non-JSON response from {methodname}")
+                    raise SessionExpiredError(
+                        f"Unexpected non-JSON response from {methodname}; session likely expired."
+                    ) from None
 
-            if not isinstance(parsed, list) or not parsed:
-                raise ISpaceError(f"Malformed AJAX response from {methodname}.")
-            item = parsed[0]
-            if item.get("error"):
-                exc = item.get("exception") or {}
-                code = str(exc.get("errorcode") or "")
-                msg = str(exc.get("message") or "Unknown Moodle AJAX error")
-                if code == "invalidsesskey" and attempt == 0:
-                    last_err = SessionExpiredError(msg)
-                    continue
-                if code in ("servicerequireslogin", "requireloginerror", "notloggedin", "invalidsesskey"):
-                    self._mark_expired(f"{methodname}: {code}")
-                    raise SessionExpiredError(f"{methodname}: {msg} ({code})")
-                raise ISpaceError(f"{methodname}: {msg} ({code})")
+                if not isinstance(parsed, list) or not parsed:
+                    raise ISpaceError(f"Malformed AJAX response from {methodname}.")
+                item = parsed[0]
+                if item.get("error"):
+                    exc = item.get("exception") or {}
+                    code = str(exc.get("errorcode") or "")
+                    msg = str(exc.get("message") or "Unknown Moodle AJAX error")
+                    if code == "invalidsesskey" and attempt == 0:
+                        last_err = SessionExpiredError(msg)
+                        continue
+                    if code in ("servicerequireslogin", "requireloginerror", "notloggedin", "invalidsesskey"):
+                        self._mark_expired(f"{methodname}: {code}")
+                        raise SessionExpiredError(f"{methodname}: {msg} ({code})")
+                    raise ISpaceError(f"{methodname}: {msg} ({code})")
 
-            data = item.get("data")
-            if cache_key and ttl > 0:
-                self.cache.set(cache_key, data)
-            return data
+                data = item.get("data")
+                if cache_key and ttl > 0:
+                    self.cache.set(cache_key, data)
+                return data
 
-        self._mark_expired(str(last_err or "sesskey retry exhausted"))
-        raise SessionExpiredError("Session expired after sesskey refresh.")
+            self._mark_expired(str(last_err or "sesskey retry exhausted"))
+            raise SessionExpiredError("Session expired after sesskey refresh.")
+
+        return self._with_relogin(_do_ajax)
 
     def get_html(self, path_or_url: str, cache_key: str | None = None, ttl: int = 0) -> str:
         if self.use_cache and cache_key and ttl > 0:
@@ -554,14 +769,18 @@ class ISpaceClient:
             if isinstance(cached, str):
                 return cached
         url = path_or_url if path_or_url.startswith("http") else f"{self.base_url()}/{path_or_url.lstrip('/')}"
-        _, _, body, final_url = self._request(url, method="GET")
-        text = body.decode("utf-8", errors="replace")
-        if "/login/" in final_url.lower() or "notloggedin" in text[:4000]:
-            self._mark_expired(f"Page redirected/notloggedin: {path_or_url}")
-            raise SessionExpiredError("MoodleSession expired while fetching page.")
-        if cache_key and ttl > 0:
-            self.cache.set(cache_key, text)
-        return text
+
+        def _do_get() -> str:
+            _, _, body, final_url = self._request(url, method="GET")
+            text = body.decode("utf-8", errors="replace")
+            if "/login/" in final_url.lower() or "notloggedin" in text[:4000]:
+                self._mark_expired(f"Page redirected/notloggedin: {path_or_url}")
+                raise SessionExpiredError("MoodleSession expired while fetching page.")
+            if cache_key and ttl > 0:
+                self.cache.set(cache_key, text)
+            return text
+
+        return self._with_relogin(_do_get)
 
     def get_userid(self) -> int:
         st = self.state
@@ -729,66 +948,69 @@ class ISpaceClient:
 
     def download(self, target: str, out_dir: Path, filename: str | None = None) -> dict[str, Any]:
         out_dir.mkdir(parents=True, exist_ok=True)
-        url = target
-        method = "GET"
-        post_data: bytes | None = None
-        content_type: str | None = None
 
-        if target.isdigit():
-            url = f"{self.base_url()}/mod/resource/view.php?id={target}&redirect=1"
-        elif "/mod/folder/view.php" in target:
-            m = re.search(r"[?&]id=(\d+)", target)
-            if m:
-                sesskey = self.fetch_sesskey()
-                url = f"{self.base_url()}/mod/folder/download_folder.php"
-                method = "POST"
-                post_data = urllib.parse.urlencode({"id": m.group(1), "sesskey": sesskey}).encode("utf-8")
-                content_type = "application/x-www-form-urlencoded"
-        elif not target.startswith("http"):
-            url = f"{self.base_url()}/{target.lstrip('/')}"
-        else:
-            # Restrict authenticated downloads to iSpace host only
-            host = urllib.parse.urlparse(url).netloc.lower()
-            expected = urllib.parse.urlparse(self.base_url()).netloc.lower()
-            if host != expected:
-                raise ISpaceError(f"Refusing to send MoodleSession cookie to non-iSpace host: {host}")
+        def _do_download() -> dict[str, Any]:
+            url = target
+            method = "GET"
+            post_data: bytes | None = None
+            content_type: str | None = None
 
-        status, hdrs, body, final_url = self._request(
-            url,
-            method=method,
-            data=post_data,
-            headers=self._headers(content_type=content_type),
-        )
-        ctype = hdrs.get("content-type", "")
-        if "text/html" in ctype.lower() and b"notloggedin" in body[:4000]:
-            self._mark_expired("Download returned login page")
-            raise SessionExpiredError("MoodleSession expired during download.")
+            if target.isdigit():
+                url = f"{self.base_url()}/mod/resource/view.php?id={target}&redirect=1"
+            elif "/mod/folder/view.php" in target:
+                m = re.search(r"[?&]id=(\d+)", target)
+                if m:
+                    sesskey = self.fetch_sesskey()
+                    url = f"{self.base_url()}/mod/folder/download_folder.php"
+                    method = "POST"
+                    post_data = urllib.parse.urlencode({"id": m.group(1), "sesskey": sesskey}).encode("utf-8")
+                    content_type = "application/x-www-form-urlencoded"
+            elif not target.startswith("http"):
+                url = f"{self.base_url()}/{target.lstrip('/')}"
+            else:
+                host = urllib.parse.urlparse(url).netloc.lower()
+                expected = urllib.parse.urlparse(self.base_url()).netloc.lower()
+                if host != expected:
+                    raise ISpaceError(f"Refusing to send MoodleSession cookie to non-iSpace host: {host}")
 
-        name = filename
-        if not name:
-            cd = hdrs.get("content-disposition", "")
-            m_utf8 = re.search(r"filename\*=UTF-8''([^;\s]+)", cd, re.I)
-            m_plain = re.search(r'filename="?([^";]+)"?', cd, re.I)
-            if m_utf8:
-                name = urllib.parse.unquote(m_utf8.group(1))
-            elif m_plain:
-                name = m_plain.group(1).strip()
-        if not name:
-            parsed_path = urllib.parse.unquote(urllib.parse.urlparse(final_url).path)
-            name = Path(parsed_path).name or f"ispace_download_{int(time.time())}"
-        name = re.sub(r"[\\/\x00]+", "_", name).strip() or "download.bin"
+            status, hdrs, body, final_url = self._request(
+                url,
+                method=method,
+                data=post_data,
+                headers=self._headers(content_type=content_type),
+            )
+            ctype = hdrs.get("content-type", "")
+            if "text/html" in ctype.lower() and b"notloggedin" in body[:4000]:
+                self._mark_expired("Download returned login page")
+                raise SessionExpiredError("MoodleSession expired during download.")
 
-        dest = out_dir / name
-        tmp = dest.with_name(dest.name + ".part")
-        tmp.write_bytes(body)
-        os.replace(tmp, dest)
-        return {
-            "path": str(dest),
-            "filename": name,
-            "bytes": len(body),
-            "content_type": ctype,
-            "status": status,
-        }
+            name = filename
+            if not name:
+                cd = hdrs.get("content-disposition", "")
+                m_utf8 = re.search(r"filename\*=UTF-8''([^;\s]+)", cd, re.I)
+                m_plain = re.search(r'filename="?([^";]+)"?', cd, re.I)
+                if m_utf8:
+                    name = urllib.parse.unquote(m_utf8.group(1))
+                elif m_plain:
+                    name = m_plain.group(1).strip()
+            if not name:
+                parsed_path = urllib.parse.unquote(urllib.parse.urlparse(final_url).path)
+                name = Path(parsed_path).name or f"ispace_download_{int(time.time())}"
+            name = re.sub(r"[\\/\x00]+", "_", name).strip() or "download.bin"
+
+            dest = out_dir / name
+            tmp = dest.with_name(dest.name + ".part")
+            tmp.write_bytes(body)
+            os.replace(tmp, dest)
+            return {
+                "path": str(dest),
+                "filename": name,
+                "bytes": len(body),
+                "content_type": ctype,
+                "status": status,
+            }
+
+        return self._with_relogin(_do_download)
 
     def notify_webhook(self, webhook_url: str, message: str) -> bool:
         payload = json.dumps(

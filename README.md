@@ -13,7 +13,9 @@
 ## 核心特性
 
 - **零 Browser Use / 零 Computer Use**：核心 iSpace 模块纯 Python 3 标准库发 HTTPS 请求（~15MB 内存、~0.3s 响应），默认输出超紧凑文本，极省 Agent Token，任意命令支持 `--json`。
-- **VPS 零密码运行 iSpace**：VPS 上不存 BNBU 密码，只存 `0600` 权限的 `MoodleSession` Cookie 与永久 `.ics` 日历链接。
+- **双模式认证（按场景任选）**：
+  - **自动重登模式（推荐本机 / 私人 VPS）**：运行一次 `ispace login` 把账号密码存进系统钥匙串（macOS Keychain / Windows 凭据管理器，或无头 Linux 环境变量 `ISPACE_USERNAME`/`ISPACE_PASSWORD`）。被踢下线或休眠超过 2 小时后**无感自动重登**（支持标准 Moodle 表单 + BNBU SSO SM2 自动回退），并内置**单次防锁号熔断**（密码错误或遇到验证码立即停手，绝不锁号）。
+  - **零密码模式（适合公网 VPS）**：VPS 上不存 BNBU 密码，只存 `0600` 权限的 `MoodleSession` Cookie 与永久 `.ics` 日历链接，配合 `core_session_touch` 30 分钟心跳保活。
 - **持续在线 + 防风控熔断**：
   - `ispace keepalive` 每 30 分钟调用 Moodle 原生 `core_session_touch` 刷新 7200 秒滑动超时；
   - 内置本地 TTL 缓存（3–30 分钟）+ 400ms 单线程节流；
@@ -53,7 +55,17 @@ cd ~/ispace-cli
 
 ---
 
-## 零密码认证（Mac → 本机 / 美国 VPS）
+## 认证配置（二选一）
+
+### 方式 A：钥匙串存密码 + 掉线自动重登（最省心）
+
+```bash
+ispace login
+```
+
+运行后会验证登录、获取 `MoodleSession`、自动生成永久 `.ics` 兜底链接，并把账号密码安全存入本机系统钥匙串（无头 Linux VPS 可改设环境变量 `ISPACE_USERNAME` 与 `ISPACE_PASSWORD`）。之后只要被踢下线或超时，任意命令都会自动静默重登一次续上会话；若改了密码导致失败，会立即触发防锁号熔断并停手，重新跑一次 `ispace login` 即可解除。
+
+### 方式 B：零密码 Cookie 推送（Mac → 本机 / 美国 VPS）
 
 1. 在浏览器正常登录 `https://ispace.bnbu.edu.cn/`（BNBU SSO 或企微扫码）。
 2. 按 `Cmd+Option+I` 打开开发者工具 → **Application** → **Cookies** → `https://ispace.bnbu.edu.cn`，复制 `MoodleSession` 的 Value（或者在 **Network** 里右键任意 iSpace 请求选 **Copy as cURL**）。

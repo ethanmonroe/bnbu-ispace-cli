@@ -302,6 +302,8 @@ def format_status(info: dict[str, Any]) -> str:
     lines = ["# iSpace CLI Status"]
     lines.append(f"- base_url: {info.get('base_url')}")
     lines.append(f"- logged_in: {info.get('logged_in')} (circuit_breaker={info.get('session_expired')})")
+    if info.get("auto_relogin"):
+        lines.append(f"- auto_relogin: {info.get('auto_relogin')}")
     if info.get("userid"):
         lines.append(f"- userid: {info.get('userid')}")
     if info.get("timeremaining") is not None:

@@ -45,6 +45,7 @@ ispace leave-list                                 # OA Leave Application history
 
 - `0`: Success.
 - `2`: `SESSION_EXPIRED` (circuit breaker tripped — **never retry in a loop**).
-  - Ask the user to copy `MoodleSession` from browser DevTools and run `./push-auth-from-mac.sh --clipboard --ssh <vps>`.
+  - If auto-relogin (`ispace login` or `ISPACE_USERNAME`/`ISPACE_PASSWORD`) is configured, the CLI already automatically retries login once on expiry; exit code `2` means either no credentials are stored or auto-relogin failed and tripped the anti-lockout guard.
+  - Ask the user to run `ispace login` (auto-relogin mode) or `./push-auth-from-mac.sh --clipboard --ssh <vps>` (zero-password mode).
   - `ispace ddl` still works automatically via the permanent read-only `.ics` fallback.
 - `1`: Network / invalid argument / configuration error.
